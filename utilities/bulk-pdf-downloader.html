@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bulk PDF Downloader</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"
+          integrity="sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG"
+          crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>
+  <style>
+    :root {
+      --text: #1b1b1b;
+      --muted: #4a4a4a;
+      --bg: #ffffff;
+      --accent: #005ea2;
+      --accent-dark: #1a4480;
+      --error: #b50909;
+      --success: #00703c;
+      --border: #757575;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+      font-size: 1rem;
+      line-height: 1.5;
+      color: var(--text);
+      background: var(--bg);
+    }
+    main { max-width: 48rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+    h1 { margin-top: 0; }
+    label, legend { font-weight: 700; }
+    .hint { color: var(--muted); margin: 0.25rem 0 0.5rem; }
+    textarea {
+      display: block;
+      width: 100%;
+      min-height: 14rem;
+      padding: 0.5rem;
+      font: 0.9375rem/1.4 ui-monospace, Consolas, monospace;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    fieldset { border: 1px solid var(--border); border-radius: 4px; margin: 1.25rem 0; padding: 0.75rem 1rem 1rem; }
+    .radio { display: block; margin: 0.25rem 0; font-weight: 400; }
+    button {
+      font: inherit;
+      padding: 0.5rem 1rem;
+      border: 2px solid var(--accent);
+      border-radius: 4px;
+      background: var(--bg);
+      color: var(--accent);
+      cursor: pointer;
+    }
+    button:hover { background: #e7f2f8; }
+    button.primary { background: var(--accent); color: #fff; }
+    button.primary:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    :focus-visible { outline: 3px solid #fd8c00; outline-offset: 2px; }
+    .location-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: 0.5rem; }
+    #progress-area { margin-top: 1.5rem; }
+    progress { width: 100%; height: 1.25rem; }
+    #summary { margin-top: 1.5rem; }
+    #summary h2 { margin-bottom: 0.5rem; }
+    .ok { color: var(--success); font-weight: 700; }
+    .warn { color: var(--error); font-weight: 700; }
+    #skipped-list li, #completed-list li { margin-bottom: 0.75rem; word-break: break-all; }
+    .reason { display: block; color: var(--muted); word-break: normal; }
+    [hidden] { display: none !important; }
+    .visually-hidden {
+      position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+      overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Bulk PDF Downloader</h1>
+    <p>Paste a list of PDF links, one per line. Then download them all as a single ZIP file or as separate files.</p>
+
+    <form id="download-form" novalidate>
+      <label for="urls">PDF URLs (one per line)</label>
+      <p id="urls-hint" class="hint">
+        Each URL must start with <code>http://</code> or <code>https://</code>.
+        Some websites block other pages from downloading their files. If that happens,
+        the summary will list the file with a direct link you can use instead.
+      </p>
+      <textarea id="urls" name="urls" aria-describedby="urls-hint" spellcheck="false" autocomplete="off"></textarea>
+
+      <fieldset>
+        <legend>Download as</legend>
+        <label class="radio"><input type="radio" name="mode" value="zip" checked> One ZIP file</label>
+        <label class="radio"><input type="radio" name="mode" value="individual"> Separate PDF files</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Save location</legend>
+        <p id="location-text" class="hint" aria-live="polite">Your browser's default download folder (usually Downloads).</p>
+        <div id="location-controls" class="location-row" hidden>
+          <button type="button" id="choose-folder">Choose folder…</button>
+          <button type="button" id="reset-folder" hidden>Use default download folder</button>
+        </div>
+        <p id="location-unsupported" class="hint" hidden>
+          This browser can't save to a chosen folder. Files will go to your browser's download folder.
+          To choose a folder, use Chrome or Edge.
+        </p>
+      </fieldset>
+
+      <button type="submit" id="start" class="primary">Download PDFs</button>
+    </form>
+
+    <div id="progress-area" hidden>
+      <p id="progress-text"></p>
+      <progress id="progress" max="1" value="0" aria-labelledby="progress-text"></progress>
+    </div>
+
+    <p id="live" class="visually-hidden" role="status"></p>
+
+    <section id="summary" hidden aria-labelledby="summary-heading">
+      <h2 id="summary-heading" tabindex="-1">Summary</h2>
+      <p id="summary-text"></p>
+      <div id="skipped" hidden>
+        <h3 id="skipped-heading">Skipped URLs</h3>
+        <ul id="skipped-list"></ul>
+      </div>
+      <div id="completed" hidden>
+        <h3>Completed URLs</h3>
+        <ul id="completed-list"></ul>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const CONCURRENCY = 4;
+      const INDIVIDUAL_DOWNLOAD_GAP_MS = 300;
+
+      const form = document.getElementById('download-form');
+      const urlsInput = document.getElementById('urls');
+      const startBtn = document.getElementById('start');
+      const chooseBtn = document.getElementById('choose-folder');
+      const resetBtn = document.getElementById('reset-folder');
+      const locationText = document.getElementById('location-text');
+      const progressArea = document.getElementById('progress-area');
+      const progressText = document.getElementById('progress-text');
+      const progressBar = document.getElementById('progress');
+      const live = document.getElementById('live');
+      const summary = document.getElementById('summary');
+      const summaryHeading = document.getElementById('summary-heading');
+      const summaryText = document.getElementById('summary-text');
+      const skippedWrap = document.getElementById('skipped');
+      const skippedList = document.getElementById('skipped-list');
+      const completedWrap = document.getElementById('completed');
+      const completedList = document.getElementById('completed-list');
+
+      const DEFAULT_LOCATION_TEXT = locationText.textContent;
+      const canPickFolder = typeof window.showDirectoryPicker === 'function';
+      let dirHandle = null;
+
+      if (canPickFolder) {
+        document.getElementById('location-controls').hidden = false;
+      } else {
+        document.getElementById('location-unsupported').hidden = false;
+      }
+
+      chooseBtn.addEventListener('click', async () => {
+        try {
+          dirHandle = await window.showDirectoryPicker({ id: 'bulk-pdf-downloader', mode: 'readwrite', startIn: 'downloads' });
+          locationText.textContent = `Saving to the folder: ${dirHandle.name}`;
+          resetBtn.hidden = false;
+        } catch (err) {
+          if (err.name !== 'AbortError') {
+            locationText.textContent = `Couldn't use that folder (${err.message}). ${DEFAULT_LOCATION_TEXT}`;
+          }
+        }
+      });
+
+      resetBtn.addEventListener('click', () => {
+        dirHandle = null;
+        locationText.textContent = DEFAULT_LOCATION_TEXT;
+        resetBtn.hidden = true;
+        chooseBtn.focus();
+      });
+
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        run().catch((err) => {
+          announce(`Something went wrong: ${err.message}`);
+          setBusy(false);
+        });
+      });
+
+      function announce(msg) {
+        live.textContent = '';
+        setTimeout(() => { live.textContent = msg; }, 50);
+      }
+
+      function setBusy(busy) {
+        for (const el of form.elements) el.disabled = busy;
+        startBtn.textContent = busy ? 'Downloading…' : 'Download PDFs';
+      }
+
+      function filenameFromUrl(url) {
+        let name = url.pathname.split('/').filter(Boolean).pop() || '';
+        try { name = decodeURIComponent(name); } catch { /* keep raw */ }
+        name = name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().replace(/^\.+/, '');
+        if (!name) name = url.hostname || 'document';
+        if (!/\.pdf$/i.test(name)) name += '.pdf';
+        return name;
+      }
+
+      function splitExt(name) {
+        const i = name.lastIndexOf('.');
+        return i > 0 ? [name.slice(0, i), name.slice(i)] : [name, ''];
+      }
+
+      function makeUnique(name, isTaken) {
+        const [base, ext] = splitExt(name);
+        let candidate = name;
+        for (let n = 1; isTaken(candidate); n++) candidate = `${base}-${n}${ext}`;
+        return candidate;
+      }
+
+      function parseInput(text) {
+        const items = [];
+        const used = new Set();
+        text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).forEach((raw) => {
+          const item = { raw, url: null, name: null, blob: null, error: null, fallback: false };
+          let url;
+          try { url = new URL(raw); } catch { url = null; }
+          if (!url || !/^https?:$/.test(url.protocol)) {
+            item.error = 'Not a valid http:// or https:// URL';
+          } else {
+            item.url = url;
+            item.name = makeUnique(filenameFromUrl(url), (c) => used.has(c.toLowerCase()));
+            used.add(item.name.toLowerCase());
+          }
+          items.push(item);
+        });
+        return items;
+      }
+
+      function looksLikePdf(bytes) {
+        // PDF files start with "%PDF-", though some have a few junk bytes first.
+        for (let i = 0; i <= bytes.length - 5; i++) {
+          if (bytes[i] === 0x25 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x44 && bytes[i + 3] === 0x46 && bytes[i + 4] === 0x2d) return true;
+        }
+        return false;
+      }
+
+      async function fetchPdf(item) {
+        let res;
+        try {
+          res = await fetch(item.url.href, { mode: 'cors', credentials: 'omit', redirect: 'follow' });
+        } catch {
+          item.error = 'The website blocked the download (CORS), or there was a network error';
+          item.fallback = true;
+          return;
+        }
+        if (!res.ok) {
+          item.error = `HTTP error ${res.status}${res.statusText ? ' ' + res.statusText : ''}`;
+          item.fallback = true;
+          return;
+        }
+        let blob;
+        try {
+          blob = await res.blob();
+        } catch (err) {
+          item.error = `The download was interrupted (${err.message})`;
+          item.fallback = true;
+          return;
+        }
+        const head = new Uint8Array(await blob.slice(0, 1024).arrayBuffer());
+        if (!looksLikePdf(head)) {
+          const type = (res.headers.get('content-type') || 'unknown').split(';')[0];
+          item.error = `Not a PDF (the server sent ${type})`;
+          item.fallback = true;
+          return;
+        }
+        item.blob = blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' });
+      }
+
+      async function fetchAll(items, onDone) {
+        const queue = items.filter((i) => !i.error);
+        let next = 0;
+        const worker = async () => {
+          while (next < queue.length) {
+            const item = queue[next++];
+            await fetchPdf(item);
+            onDone(item);
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker));
+      }
+
+      async function fileExists(dir, name) {
+        try {
+          await dir.getFileHandle(name);
+          return true;
+        } catch (err) {
+          if (err.name === 'NotFoundError') return false;
+          // A subfolder with the same name exists.
+          if (err.name === 'TypeMismatchError') return true;
+          throw err;
+        }
+      }
+
+      async function writeToFolder(dir, name, blob) {
+        const [base, ext] = splitExt(name);
+        let candidate = name;
+        for (let n = 1; await fileExists(dir, candidate); n++) candidate = `${base}-${n}${ext}`;
+        const handle = await dir.getFileHandle(candidate, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return candidate;
+      }
+
+      function browserDownload(name, blob) {
+        const href = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = href;
+        a.download = name;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(href), 60000);
+      }
+
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+      async function ensureFolderPermission() {
+        if (!dirHandle) return true;
+        const opts = { mode: 'readwrite' };
+        if ((await dirHandle.queryPermission(opts)) === 'granted') return true;
+        return (await dirHandle.requestPermission(opts)) === 'granted';
+      }
+
+      async function run() {
+        const items = parseInput(urlsInput.value);
+        if (!items.length) {
+          announce('Paste at least one URL first.');
+          urlsInput.focus();
+          return;
+        }
+        const mode = form.elements.mode.value;
+        if (mode === 'zip' && typeof window.JSZip !== 'function') {
+          announce('The ZIP library did not load. Check your connection or choose "Separate PDF files".');
+          return;
+        }
+        // Request folder permission first, while the click still counts as user activation.
+        if (!(await ensureFolderPermission())) {
+          announce('Permission to save to the chosen folder was denied. Choose the folder again or use the default download folder.');
+          return;
+        }
+
+        setBusy(true);
+        summary.hidden = true;
+        skippedList.replaceChildren();
+        progressArea.hidden = false;
+
+        const total = items.length;
+        const toFetch = items.filter((i) => !i.error).length;
+        let done = 0;
+        progressBar.max = Math.max(toFetch, 1);
+        progressBar.value = 0;
+        progressText.textContent = `Fetching 0 of ${toFetch} files…`;
+        announce(`Downloading ${toFetch} of ${total} URLs.`);
+
+        let saveChain = Promise.resolve();
+        const savedNames = new Map();
+
+        await fetchAll(items, (item) => {
+          done++;
+          progressBar.value = done;
+          progressText.textContent = `Fetching ${done} of ${toFetch} files…`;
+          // Write to the chosen folder in order (one at a time) so name checks don't race.
+          if (mode === 'individual' && dirHandle && item.blob) {
+            saveChain = saveChain.then(async () => {
+              try {
+                savedNames.set(item, await writeToFolder(dirHandle, item.name, item.blob));
+              } catch (err) {
+                item.error = `Couldn't save to the folder (${err.message})`;
+                item.fallback = true;
+              }
+              item.blob = null;
+            });
+          }
+        });
+        await saveChain;
+
+        const ok = items.filter((i) => !i.error && (i.blob || savedNames.has(i)));
+        let locationMsg = '';
+
+        if (mode === 'zip' && ok.length) {
+          progressText.textContent = 'Building ZIP file…';
+          const zip = new window.JSZip();
+          ok.forEach((i) => zip.file(i.name, i.blob));
+          // PDFs are already compressed, so storing them is much faster with little size difference.
+          const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+          const stamp = new Date().toISOString().slice(0, 16).replace('T', '_').replace(':', '');
+          const zipName = `pdfs_${stamp}.zip`;
+          if (dirHandle) {
+            const saved = await writeToFolder(dirHandle, zipName, zipBlob);
+            locationMsg = ` They were saved as ${saved} in the folder ${dirHandle.name}.`;
+          } else {
+            browserDownload(zipName, zipBlob);
+            locationMsg = ` They were saved as ${zipName} in your browser's download folder.`;
+          }
+        } else if (mode === 'individual' && ok.length) {
+          if (dirHandle) {
+            locationMsg = ` They were saved in the folder ${dirHandle.name}.`;
+          } else {
+            progressText.textContent = 'Saving files…';
+            for (const i of ok) {
+              browserDownload(i.name, i.blob);
+              await sleep(INDIVIDUAL_DOWNLOAD_GAP_MS);
+            }
+            locationMsg = " They were saved in your browser's download folder. If only one file appeared, allow this page to download multiple files.";
+          }
+        }
+        items.forEach((i) => { i.blob = null; });
+
+        const skipped = items.filter((i) => i.error);
+        progressArea.hidden = true;
+        summaryText.replaceChildren();
+        const strong = document.createElement('span');
+        strong.className = ok.length === total ? 'ok' : 'warn';
+        strong.textContent = `Saved ${ok.length} of ${total} files.`;
+        summaryText.append(strong, ok.length ? locationMsg : ' No files were saved.');
+        if (skipped.length) {
+          summaryText.append(` ${skipped.length} ${skipped.length === 1 ? 'URL was' : 'URLs were'} skipped (listed below).`);
+        }
+
+        const newTabLink = (i) => {
+          const a = document.createElement('a');
+          a.href = i.url.href;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = i.raw;
+          return [a, ' (opens in a new tab)'];
+        };
+        const detail = (text) => {
+          const span = document.createElement('span');
+          span.className = 'reason';
+          span.textContent = text;
+          return span;
+        };
+
+        skipped.forEach((i) => {
+          const li = document.createElement('li');
+          if (i.fallback) {
+            li.append(...newTabLink(i));
+          } else {
+            li.append(i.raw);
+          }
+          li.append(detail(`Reason: ${i.error}`));
+          skippedList.append(li);
+        });
+        skippedWrap.hidden = !skipped.length;
+
+        completedList.replaceChildren();
+        ok.forEach((i) => {
+          const li = document.createElement('li');
+          li.append(...newTabLink(i), detail(`Saved as: ${savedNames.get(i) || i.name}`));
+          completedList.append(li);
+        });
+        completedWrap.hidden = !ok.length;
+
+        setBusy(false);
+        summary.hidden = false;
+        summaryHeading.focus();
+      }
+    })();
+  </script>
+</body>
+</html>
